@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.11.9
+
+- Updates **Nature Frame** to **0.8.3**:
+  - Introduces one shared DataUpdateCoordinator per config entry with
+    should_poll = False on gallery switches and selects, eliminating repeated
+    Home Assistant >10 seconds entity update warnings.
+  - Shares one NatureFrameCatalog across all screen profiles to prevent
+    duplicate GitHub/Wikimedia API calls and /media scans.
+  - Adds strict iohttp.ClientTimeout limits (5 s/request, 8 s remote budget,
+    max 4 concurrent requests), cached live gallery preservation and exponential
+    backoff on upstream failures.
+  - Offloads remaining local Path.resolve() and cache is_file() calls in
+    raming.py to sync_add_executor_job and avoids blocking media_source
+    playback on remote refreshes.
+
 ## 0.11.8
 
 - Publishes Quick Actions & Clock 0.2.8 with the dedicated GitHub update source:

@@ -1,20 +1,19 @@
-## Screensaver Overlay Suite 0.11.8
+## Screensaver Overlay Suite 0.11.9
 
-Quick Actions & Clock 0.2.8 is now available directly through Kiosk's GitHub updater:
-https://github.com/mortalone/kiosk-satellite-quick-actions
+Includes **Nature Frame 0.8.3** with major Home Assistant polling and stability fixes:
 
-Use Display & clock settings (saved) in plugin Actions to configure dashboard
-quickactions and independent clock/date display. Choices persist across restarts.
-The normal manifest remains within Kiosk's 20-setting limit while retaining
-battery icons/color, ordering and per-item entity/time rules from the separate repo.
-The 0.11.7 Quick Actions ZIP exceeded the setting limit; use 0.2.8 instead.
-Party actions are hidden by default and its existing opt-in still works.
-The plugin clock is always hidden in Party Mode.
+- Replaces per-switch polling (`should_poll = True`) with one shared
+  `DataUpdateCoordinator` (`NatureFrameCoordinator`) per config entry and sets
+  `should_poll = False` on all gallery switches and selects, eliminating
+  simultaneous `>10 seconds` entity update warnings across profiles.
+- Shares a single `NatureFrameCatalog` cache across all configured screen
+  profiles so multiple profiles no longer duplicate GitHub/Wikimedia API calls
+  or `/media` scans.
+- Enforces strict `aiohttp.ClientTimeout` limits (5 s per request, 8 s remote
+  refresh budget, max 4 concurrent requests), preserves partial pagination and
+  cached live galleries on transient failures, and adds exponential backoff.
+- Moves remaining local `Path.resolve()` and cache `is_file()` checks in
+  `framing.py` off the MainThread into `async_add_executor_job`, and avoids
+  blocking `media_source` playback/browsing on remote refreshes.
 
-Wall Art/Fotoo launch/attach commands and the ready-made HA scripts remain included.
-Nature Frame 0.8.2 retains the signed private gallery cover fix.
-
-The dedicated repo is the update source for Quick Actions. Suite ZIPs remain
-available, including the unchanged compatibility, doorbell, Now Playing and
-spectrum plugins. CI validates host manifest budgets, visibility rules, battery
-levels and Android compilation/D8 packaging.
+Kiosk Satellite overlay plugins remain unchanged from 0.11.8.
