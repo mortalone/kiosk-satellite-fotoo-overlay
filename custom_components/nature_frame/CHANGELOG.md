@@ -1,5 +1,33 @@
 # Nature Frame changelog
 
+## 0.8.3
+
+- Fixes repeated Home Assistant >10 second update timeout warnings across all
+  
+ature_frame gallery switches.
+- Introduces one shared DataUpdateCoordinator (NatureFrameCoordinator) per
+  config entry and sets should_poll = False on NatureFrameGallerySwitch and
+  NatureFrameGallerySelect so individual entities never trigger their own
+  network or disk polls.
+- Shares a single NatureFrameCatalog cache across all configured screen
+  profiles so multiple profiles no longer duplicate GitHub/Wikimedia API calls
+  or /media scans.
+- Enforces strict iohttp.ClientTimeout limits (5 s per request, 8 s total
+  remote refresh budget, max 4 concurrent requests) and preserves partial
+  pagination and cached live galleries on transient failures.
+- Adds exponential backoff (60 s up to 1 h for remote sources; 60 s up to
+  15 min on coordinator errors) instead of hammering slow or unreachable
+  endpoints.
+- Moves remaining local Path.resolve() and cache is_file() checks in
+  raming.py off the Home Assistant MainThread into sync_add_executor_job.
+- Avoids blocking media_source playback/browsing on remote catalog refreshes
+  once galleries are cached.
+
+## 0.8.2
+
+- Signs private collection preview URLs with Home Assistant's content user and
+  caches signed cover paths so Lovelace tiles render reliably without reloads.
+
 ## 0.8.1
 
 - Fixes broken/missing Lovelace thumbnails for private collections such as

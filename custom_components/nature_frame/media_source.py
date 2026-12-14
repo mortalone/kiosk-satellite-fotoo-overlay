@@ -14,7 +14,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 
 from .catalog import NatureFrameCatalog, NatureImage
-from .const import DOMAIN
+from .const import DATA_CATALOG, DATA_COORDINATORS, DOMAIN
 from .framing import async_framed_url
 from .profile import entry_profile_id, entry_profile_name
 from .selection import selected_gallery_keys
@@ -23,10 +23,19 @@ BALANCED_ITEMS_PER_COLLECTION = 80
 
 
 def _catalog(hass: HomeAssistant) -> NatureFrameCatalog:
-    entries = hass.data.get(DOMAIN, {})
-    if not entries:
+    domain_data = hass.data.get(DOMAIN, {})
+    if not domain_data:
         raise Unresolvable("Nature Frame is not configured")
-    return next(iter(entries.values()))
+    catalog = domain_data.get(DATA_CATALOG)
+    if isinstance(catalog, NatureFrameCatalog):
+        return catalog
+    coordinators = domain_data.get(DATA_COORDINATORS, {})
+    if coordinators:
+        return next(iter(coordinators.values())).catalog
+    for value in domain_data.values():
+        if isinstance(value, NatureFrameCatalog):
+            return value
+    raise Unresolvable("Nature Frame is not configured")
 
 
 def _profile_entries(hass: HomeAssistant) -> list[ConfigEntry]:
@@ -87,7 +96,8 @@ class NatureFrameMediaSource(MediaSource):
     @override
     async def async_resolve_media(self, item: MediaSourceItem) -> PlayMedia:
         catalog = _catalog(self.hass)
-        await catalog.async_refresh()
+        if not catalog.galleries:
+            await catalog.async_refresh()
         parts = [part for part in item.identifier.split("/") if part]
 
         # Profile playlists use pre-framed images. The canvas matches the
@@ -100,6 +110,9 @@ class NatureFrameMediaSource(MediaSource):
             if entry is None:
                 raise Unresolvable("Unknown Nature Frame screen profile")
             image = _find_image(catalog, gallery_key, orientation, image_key)
+            if image is None:
+                await catalog.async_refresh(refresh_remote=False)
+                image = _find_image(catalog, gallery_key, orientation, image_key)
             if image is None:
                 raise Unresolvable(f"Unknown Nature Frame item: {item.identifier}")
             try:
@@ -121,6 +134,9 @@ class NatureFrameMediaSource(MediaSource):
 
         _, gallery_key, orientation, image_key = parts[:4]
         image = _find_image(catalog, gallery_key, orientation, image_key)
+        if image is None:
+            await catalog.async_refresh(refresh_remote=False)
+            image = _find_image(catalog, gallery_key, orientation, image_key)
         if image is not None:
             return PlayMedia(image.url, image.mime_type)
         raise Unresolvable(f"Unknown Nature Frame item: {item.identifier}")
@@ -128,7 +144,7 @@ class NatureFrameMediaSource(MediaSource):
     @override
     async def async_browse_media(self, item: MediaSourceItem) -> BrowseMediaSource:
         catalog = _catalog(self.hass)
-        await catalog.async_refresh()
+        await catalog.async_refresh(refresh_remote=not catalog.galleries)
         identifier = item.identifier or ""
         profiles = _profile_entries(self.hass)
         first_profile = profiles[0] if profiles else None

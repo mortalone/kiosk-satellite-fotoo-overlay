@@ -2,8 +2,15 @@ from __future__ import annotations
 
 import hashlib
 from io import BytesIO
+import os
 from pathlib import Path
+from typing import Any
 from urllib.parse import unquote
+
+try:
+    from aiohttp import ClientTimeout
+except ImportError:  # pragma: no cover - minimal test environments without aiohttp
+    ClientTimeout = None  # type: ignore[assignment]
 
 from PIL import Image, ImageChops, ImageFilter, ImageOps, ImageStat
 
@@ -11,7 +18,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
-from .catalog import NatureImage
+from .catalog import NatureImage, USER_AGENT
 from .profile import (
     FILL_EDGE,
     FILL_EDGE_BLUR,
@@ -29,6 +36,18 @@ MEDIA_ROOT = Path("/media")
 MEDIA_URL_ROOT = "/media/local"
 MAX_LONG_EDGE = 1600
 CACHE_GENERATION = "frame-v4"
+IMAGE_HTTP_TIMEOUT_SECONDS = 10.0
+IMAGE_HTTP_CONNECT_TIMEOUT_SECONDS = 3.0
+
+
+def _build_http_timeout(total_seconds: float) -> Any:
+    if ClientTimeout is not None:
+        return ClientTimeout(
+            total=total_seconds,
+            connect=min(IMAGE_HTTP_CONNECT_TIMEOUT_SECONDS, total_seconds),
+            sock_read=total_seconds,
+        )
+    return total_seconds
 
 
 def _parse_ratio(value: str, orientation: str) -> float:
@@ -316,11 +335,24 @@ def _render_frame(
 
     canvas.paste(resized, (left, top))
     destination.parent.mkdir(parents=True, exist_ok=True)
-    canvas.save(destination, format="JPEG", quality=92, optimize=True)
+    tmp_path = destination.with_name(f".{destination.name}.{os.getpid()}.tmp")
+    try:
+        canvas.save(tmp_path, format="JPEG", quality=92, optimize=True)
+        os.replace(tmp_path, destination)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _is_local_media_url(url: str) -> bool:
+    return url.startswith(f"{MEDIA_URL_ROOT}/")
 
 
 def _local_media_path(url: str) -> Path | None:
-    if not url.startswith(f"{MEDIA_URL_ROOT}/"):
+    if not _is_local_media_url(url):
         return None
 
     relative = unquote(url[len(MEDIA_URL_ROOT) + 1 :])
@@ -333,29 +365,41 @@ def _local_media_path(url: str) -> Path | None:
     return path
 
 
+def _local_source_fingerprint(url: str) -> str:
+    path = _local_media_path(url)
+    if path is None:
+        return url
+    stat = path.stat()
+    return f"{url}|{stat.st_size}|{stat.st_mtime_ns}"
+
+
+def _read_local_image_bytes(url: str) -> bytes:
+    path = _local_media_path(url)
+    if path is None:
+        raise ValueError("Not a local media path")
+    return path.read_bytes()
+
+
 async def _async_source_fingerprint(
     hass: HomeAssistant,
     image: NatureImage,
 ) -> str:
-    path = _local_media_path(image.url)
-    if path is None:
+    if not _is_local_media_url(image.url):
         return image.url
-
-    def _fingerprint() -> str:
-        stat = path.stat()
-        return f"{image.url}|{stat.st_size}|{stat.st_mtime_ns}"
-
-    return await hass.async_add_executor_job(_fingerprint)
+    return await hass.async_add_executor_job(_local_source_fingerprint, image.url)
 
 
 async def _async_image_bytes(hass: HomeAssistant, image: NatureImage) -> bytes:
-    path = _local_media_path(image.url)
-    if path is not None:
-        return await hass.async_add_executor_job(path.read_bytes)
+    if _is_local_media_url(image.url):
+        return await hass.async_add_executor_job(_read_local_image_bytes, image.url)
 
     session = async_get_clientsession(hass)
-    headers = {"User-Agent": "HomeAssistant-NatureFrame/0.8.0"}
-    async with session.get(image.url, headers=headers, timeout=30) as response:
+    headers = {"User-Agent": USER_AGENT}
+    async with session.get(
+        image.url,
+        headers=headers,
+        timeout=_build_http_timeout(IMAGE_HTTP_TIMEOUT_SECONDS),
+    ) as response:
         response.raise_for_status()
         return await response.read()
 
@@ -381,7 +425,8 @@ async def async_framed_url(
     ).hexdigest()
     destination = CACHE_ROOT / f"{cache_key}.jpg"
 
-    if not destination.is_file():
+    exists = await hass.async_add_executor_job(destination.is_file)
+    if not exists:
         data = await _async_image_bytes(hass, image)
         await hass.async_add_executor_job(
             _render_frame,

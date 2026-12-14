@@ -2,13 +2,14 @@ from __future__ import annotations
 
 from homeassistant.components.switch import SwitchEntity
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity import DeviceInfo
+from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.util import slugify
 
-from .catalog import NatureFrameCatalog
-from .const import DOMAIN
+from .const import DATA_COORDINATORS, DOMAIN
+from .coordinator import NatureFrameCoordinator
 from .profile import entry_profile_id, entry_profile_name
 from .selection import async_update_gallery_selection, selected_gallery_keys
 
@@ -18,34 +19,62 @@ async def async_setup_entry(
     entry: ConfigEntry,
     async_add_entities,
 ) -> None:
-    catalog: NatureFrameCatalog = hass.data[DOMAIN][entry.entry_id]
-    entities = [
-        NatureFrameGallerySwitch(hass, entry, catalog, key)
-        for key in catalog.gallery_keys()
+    coordinator: NatureFrameCoordinator = hass.data[DOMAIN][DATA_COORDINATORS][
+        entry.entry_id
     ]
-    async_add_entities(entities, True)
+    initial_keys = coordinator.catalog.gallery_keys()
+    known_keys = set(initial_keys)
+    entities = [
+        NatureFrameGallerySwitch(coordinator, entry, key)
+        for key in initial_keys
+    ]
+    async_add_entities(entities, update_before_add=False)
+
+    @callback
+    def _async_add_new_galleries() -> None:
+        new_keys = [
+            key
+            for key in coordinator.catalog.gallery_keys()
+            if key not in known_keys
+        ]
+        if not new_keys:
+            return
+        known_keys.update(new_keys)
+        async_add_entities(
+            [
+                NatureFrameGallerySwitch(coordinator, entry, key)
+                for key in new_keys
+            ],
+            update_before_add=False,
+        )
+
+    entry.async_on_unload(
+        coordinator.async_add_listener(_async_add_new_galleries)
+    )
 
 
-class NatureFrameGallerySwitch(SwitchEntity):
+class NatureFrameGallerySwitch(
+    CoordinatorEntity[NatureFrameCoordinator],
+    SwitchEntity,
+):
     _attr_has_entity_name = True
     _attr_icon = "mdi:image-multiple"
-    _attr_should_poll = True
+    _attr_should_poll = False
 
     def __init__(
         self,
-        hass: HomeAssistant,
+        coordinator: NatureFrameCoordinator,
         entry: ConfigEntry,
-        catalog: NatureFrameCatalog,
         gallery_key: str,
     ) -> None:
-        self.hass = hass
+        super().__init__(coordinator)
         self.entry = entry
-        self.catalog = catalog
+        self.catalog = coordinator.catalog
         self.gallery_key = gallery_key
 
         profile_id = entry_profile_id(entry)
         profile_name = entry_profile_name(entry)
-        gallery = catalog.gallery(gallery_key)
+        gallery = self.catalog.gallery(gallery_key)
 
         self._attr_name = gallery.title if gallery else gallery_key
         self._attr_suggested_object_id = slugify(
@@ -97,11 +126,6 @@ class NatureFrameGallerySwitch(SwitchEntity):
             "virtual": gallery.is_virtual,
         }
 
-    async def async_update(self) -> None:
-        # Keep local/private library thumbnails and image counts current without
-        # requiring a Home Assistant restart after files are added.
-        await self.catalog.async_refresh()
-
     @property
     def is_on(self) -> bool:
         return self.gallery_key in selected_gallery_keys(
@@ -113,8 +137,9 @@ class NatureFrameGallerySwitch(SwitchEntity):
         selected = selected_gallery_keys(self.entry, available)
         if self.gallery_key not in selected:
             selected.append(self.gallery_key)
-        async_update_gallery_selection(self.hass, self.entry, selected)
-        self.async_write_ha_state()
+        hass = self.hass or self.coordinator.hass
+        async_update_gallery_selection(hass, self.entry, selected)
+        self.coordinator.async_update_listeners()
 
     async def async_turn_off(self, **kwargs) -> None:
         available = self.catalog.gallery_keys()
@@ -124,5 +149,6 @@ class NatureFrameGallerySwitch(SwitchEntity):
             raise HomeAssistantError(
                 "At least one Nature Frame collection must remain enabled"
             )
-        async_update_gallery_selection(self.hass, self.entry, selected)
-        self.async_write_ha_state()
+        hass = self.hass or self.coordinator.hass
+        async_update_gallery_selection(hass, self.entry, selected)
+        self.coordinator.async_update_listeners()

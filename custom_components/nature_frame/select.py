@@ -4,9 +4,10 @@ from homeassistant.components.select import SelectEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity import DeviceInfo
+from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .catalog import NatureFrameCatalog
-from .const import DOMAIN
+from .const import DATA_COORDINATORS, DOMAIN
+from .coordinator import NatureFrameCoordinator
 from .profile import entry_profile_id, entry_profile_name
 from .selection import async_update_gallery_selection, selected_gallery_keys
 
@@ -16,24 +17,32 @@ async def async_setup_entry(
     entry: ConfigEntry,
     async_add_entities,
 ) -> None:
-    catalog: NatureFrameCatalog = hass.data[DOMAIN][entry.entry_id]
-    async_add_entities([NatureFrameGallerySelect(hass, entry, catalog)], True)
+    coordinator: NatureFrameCoordinator = hass.data[DOMAIN][DATA_COORDINATORS][
+        entry.entry_id
+    ]
+    async_add_entities(
+        [NatureFrameGallerySelect(coordinator, entry)],
+        update_before_add=False,
+    )
 
 
-class NatureFrameGallerySelect(SelectEntity):
+class NatureFrameGallerySelect(
+    CoordinatorEntity[NatureFrameCoordinator],
+    SelectEntity,
+):
     _attr_has_entity_name = True
     _attr_name = "Single gallery"
     _attr_icon = "mdi:image-multiple"
+    _attr_should_poll = False
 
     def __init__(
         self,
-        hass: HomeAssistant,
+        coordinator: NatureFrameCoordinator,
         entry: ConfigEntry,
-        catalog: NatureFrameCatalog,
     ) -> None:
-        self.hass = hass
+        super().__init__(coordinator)
         self.entry = entry
-        self.catalog = catalog
+        self.catalog = coordinator.catalog
 
         profile_id = entry_profile_id(entry)
         profile_name = entry_profile_name(entry)
@@ -68,5 +77,6 @@ class NatureFrameGallerySelect(SelectEntity):
             raise ValueError(f"Unsupported gallery: {option}")
         # Compatibility helper: selecting here intentionally returns this
         # screen profile to one active collection. Multi-select uses switches.
-        async_update_gallery_selection(self.hass, self.entry, [option])
-        self.async_write_ha_state()
+        hass = self.hass or self.coordinator.hass
+        async_update_gallery_selection(hass, self.entry, [option])
+        self.coordinator.async_update_listeners()

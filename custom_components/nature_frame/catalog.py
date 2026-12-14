@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import html
+import logging
 import mimetypes
 import re
 import time
@@ -12,16 +13,33 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
+try:
+    from aiohttp import ClientTimeout
+except ImportError:  # pragma: no cover - minimal test environments without aiohttp
+    ClientTimeout = None  # type: ignore[assignment]
+
 from PIL import Image, ImageOps
 
 from homeassistant.core import HomeAssistant
 from homeassistant.components.http.auth import async_sign_path
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
+_LOGGER = logging.getLogger(__name__)
+
 INKY_REPO = "veteranbv/inky-bird-frame"
 INKY_BRANCH = "main"
 REFRESH_SECONDS = 6 * 60 * 60
-PRIVATE_REFRESH_SECONDS = 10
+PRIVATE_REFRESH_SECONDS = 30
+HTTP_TIMEOUT_SECONDS = 5.0
+HTTP_CONNECT_TIMEOUT_SECONDS = 3.0
+REMOTE_REFRESH_BUDGET_SECONDS = 8.0
+MAX_CONCURRENT_REMOTE_REQUESTS = 4
+BACKOFF_BASE_SECONDS = 60
+BACKOFF_MAX_SECONDS = 3600
+USER_AGENT = (
+    "HomeAssistant-NatureFrame/0.8.3 "
+    "(https://github.com/mortalone/kiosk-satellite-fotoo-overlay)"
+)
 INKY_PATH_RE = re.compile(
     r"^catalog/species/(?P<species>[^/]+)/(?P<variant>portrait|display)\.png$"
 )
@@ -36,6 +54,14 @@ SUPPORTED_PRIVATE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
 SEEDED_PRIVATE_COLLECTIONS: dict[str, tuple[str, str]] = {
     "zoo private": ("private-zoo", "Zoo · Private"),
 }
+
+
+def _build_http_timeout(total_seconds: float) -> Any:
+    total = max(0.5, float(total_seconds))
+    connect = min(HTTP_CONNECT_TIMEOUT_SECONDS, total)
+    if ClientTimeout is not None:
+        return ClientTimeout(total=total, connect=connect, sock_read=total)
+    return total
 
 
 @dataclass(frozen=True)
@@ -216,70 +242,61 @@ class NatureFrameCatalog:
         self._private_galleries: dict[str, NatureGallery] = {}
         self._last_refresh = 0.0
         self._last_private_refresh = 0.0
+        self._remote_failure_count = 0
+        self._next_remote_retry_at = 0.0
+        self.remote_backoff_seconds = 0.0
+        self.last_remote_error: str | None = None
+        self.last_remote_duration = 0.0
         self._signed_covers: dict[str, tuple[float, str]] = {}
         self._lock = asyncio.Lock()
 
-    async def async_refresh(self, force: bool = False) -> None:
+    async def async_refresh(
+        self,
+        force: bool = False,
+        *,
+        refresh_remote: bool = True,
+    ) -> None:
         async with self._lock:
             now = time.monotonic()
-            refresh_remote = (
+            should_refresh_remote = refresh_remote and (
                 force
-                or not self._remote_galleries
-                or now - self._last_refresh >= REFRESH_SECONDS
+                or (
+                    now >= self._next_remote_retry_at
+                    and (
+                        not self._remote_galleries
+                        or self._remote_failure_count > 0
+                        or now - self._last_refresh >= REFRESH_SECONDS
+                    )
+                )
             )
 
-            if refresh_remote:
-                remote: dict[str, NatureGallery] = {}
+            if should_refresh_remote:
+                await self._async_refresh_remote()
 
-                try:
-                    remote["birds"] = await self._async_load_inky()
-                except Exception:
-                    pass
-
-                commons_items = list(COMMONS_GALLERIES.items())
-                results = await asyncio.gather(
-                    *[
-                        self._async_load_commons(key, spec)
-                        for key, spec in commons_items
-                    ],
-                    return_exceptions=True,
-                )
-                for (key, spec), result in zip(commons_items, results):
-                    if isinstance(result, NatureGallery):
-                        remote[result.key] = result
-                    else:
-                        fallback_gallery = self._fallback_commons_gallery(
-                            key,
-                            spec,
-                        )
-                        if fallback_gallery:
-                            remote[key] = fallback_gallery
-
-                for key, (title, members) in VIRTUAL_GALLERIES.items():
-                    gallery = self._build_virtual_gallery(key, title, members, remote)
-                    if gallery:
-                        remote[key] = gallery
-
-                if remote:
-                    self._remote_galleries = remote
-                    self._last_refresh = time.monotonic()
-                elif not self._remote_galleries:
-                    raise RuntimeError("Nature Frame could not load any remote galleries")
-
+            now = time.monotonic()
             refresh_private = (
                 force
-                or not self._private_galleries
+                or self._last_private_refresh == 0.0
                 or now - self._last_private_refresh >= PRIVATE_REFRESH_SECONDS
             )
             if refresh_private:
-                self._private_galleries = await self.hass.async_add_executor_job(
-                    self._load_private_galleries
-                )
-                self._last_private_refresh = time.monotonic()
+                try:
+                    self._private_galleries = await self.hass.async_add_executor_job(
+                        self._load_private_galleries
+                    )
+                except Exception as err:
+                    _LOGGER.warning(
+                        "Nature Frame private gallery scan failed (%s); "
+                        "keeping cached private collections",
+                        err,
+                    )
+                finally:
+                    self._last_private_refresh = time.monotonic()
 
             # <img src> in Lovelace cannot send HA's bearer header to /media.
             # Sign only the preview path, using HA's limited content user.
             # Cache it so routine entity updates do not reload all cover images.
+            now = time.monotonic()
             active_paths = set()
             for key, gallery in self._private_galleries.items():
                 path = (gallery.thumbnail or "").split("?", 1)[0]
@@ -288,10 +305,21 @@ class NatureFrameCatalog:
                 active_paths.add(path)
                 cached = self._signed_covers.get(path)
                 if cached is None or now >= cached[0]:
-                    url = async_sign_path(self.hass, path, timedelta(days=2), use_content_user=True)
+                    url = async_sign_path(
+                        self.hass,
+                        path,
+                        timedelta(days=2),
+                        use_content_user=True,
+                    )
                     cached = self._signed_covers[path] = (now + 24 * 60 * 60, url)
-                self._private_galleries[key] = replace(gallery, cover_thumbnail=cached[1])
-            self._signed_covers = {p: value for p, value in self._signed_covers.items() if p in active_paths}
+                self._private_galleries[key] = replace(
+                    gallery, cover_thumbnail=cached[1]
+                )
+            self._signed_covers = {
+                p: value
+                for p, value in self._signed_covers.items()
+                if p in active_paths
+            }
 
             self.galleries = {
                 **self._remote_galleries,
@@ -301,28 +329,180 @@ class NatureFrameCatalog:
             if not self.galleries:
                 raise RuntimeError("Nature Frame could not load any galleries")
 
+    async def _async_refresh_remote(self) -> None:
+        started = time.monotonic()
+        deadline = started + REMOTE_REFRESH_BUDGET_SECONDS
+        semaphore = asyncio.Semaphore(MAX_CONCURRENT_REMOTE_REQUESTS)
+
+        async def _guarded_inky() -> NatureGallery:
+            return await self._async_load_inky(
+                semaphore=semaphore,
+                deadline=deadline,
+            )
+
+        async def _guarded_commons(
+            key: str,
+            spec: CommonsGallerySpec,
+        ) -> NatureGallery:
+            return await self._async_load_commons(
+                key,
+                spec,
+                semaphore=semaphore,
+                deadline=deadline,
+            )
+
+        tasks: dict[str, asyncio.Task[NatureGallery]] = {
+            "birds": asyncio.create_task(_guarded_inky()),
+        }
+        for key, spec in COMMONS_GALLERIES.items():
+            tasks[key] = asyncio.create_task(_guarded_commons(key, spec))
+
+        done, pending = await asyncio.wait(
+            tasks.values(),
+            timeout=REMOTE_REFRESH_BUDGET_SECONDS,
+        )
+        if pending:
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+
+        remote: dict[str, NatureGallery] = {}
+        errors: list[str] = []
+
+        for key, task in tasks.items():
+            result: NatureGallery | None = None
+            if task in done and not task.cancelled():
+                exc = task.exception()
+                if exc is None:
+                    result = task.result()
+                else:
+                    errors.append(f"{key}: {type(exc).__name__}: {exc}")
+            else:
+                errors.append(f"{key}: timeout")
+
+            if isinstance(result, NatureGallery):
+                remote[result.key] = result
+                continue
+
+            # Preserve previously cached live gallery when an upstream source
+            # times out or fails instead of wiping it out.
+            cached_gallery = self._remote_galleries.get(key)
+            if cached_gallery is not None:
+                remote[key] = cached_gallery
+                continue
+
+            if key in COMMONS_GALLERIES:
+                fallback_gallery = self._fallback_commons_gallery(
+                    key,
+                    COMMONS_GALLERIES[key],
+                )
+                if fallback_gallery is not None:
+                    remote[key] = fallback_gallery
+
+        for key, (title, members) in VIRTUAL_GALLERIES.items():
+            gallery = self._build_virtual_gallery(key, title, members, remote)
+            if gallery:
+                remote[key] = gallery
+
+        finished = time.monotonic()
+        self.last_remote_duration = finished - started
+
+        if not errors:
+            if self._remote_failure_count > 0:
+                _LOGGER.info(
+                    "Nature Frame remote catalog recovered in %.2fs after %d degraded attempt(s)",
+                    self.last_remote_duration,
+                    self._remote_failure_count,
+                )
+            self._remote_failure_count = 0
+            self.remote_backoff_seconds = 0.0
+            self.last_remote_error = None
+            self._last_refresh = finished
+            self._next_remote_retry_at = finished + REFRESH_SECONDS
+        else:
+            self._remote_failure_count += 1
+            backoff = min(
+                BACKOFF_MAX_SECONDS,
+                BACKOFF_BASE_SECONDS * (2 ** (self._remote_failure_count - 1)),
+            )
+            self.remote_backoff_seconds = float(backoff)
+            self.last_remote_error = "; ".join(errors[:3])
+            self._next_remote_retry_at = finished + backoff
+            _LOGGER.warning(
+                "Nature Frame remote catalog refresh degraded "
+                "(%d/%d source(s) failed in %.2fs: %s); "
+                "using cached/fallback galleries and backing off for %ds",
+                len(errors),
+                len(tasks),
+                self.last_remote_duration,
+                self.last_remote_error,
+                backoff,
+            )
+
+        if remote:
+            self._remote_galleries = remote
+        elif not self._remote_galleries:
+            raise RuntimeError("Nature Frame could not load any remote galleries")
+
     async def _async_get_json(
-        self, url: str, *, params: dict[str, str] | None = None
+        self,
+        url: str,
+        *,
+        params: dict[str, str] | None = None,
+        semaphore: asyncio.Semaphore | None = None,
+        deadline: float | None = None,
     ) -> Any:
+        timeout_seconds = HTTP_TIMEOUT_SECONDS
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.1:
+                raise TimeoutError("Remote catalog refresh budget exceeded")
+            timeout_seconds = min(timeout_seconds, remaining)
+
         session = async_get_clientsession(self.hass)
         headers = {
             "Accept": "application/json",
-            "User-Agent": "HomeAssistant-NatureFrame/0.8.1",
+            "User-Agent": USER_AGENT,
         }
-        async with session.get(
-            url, params=params, headers=headers, timeout=30
-        ) as response:
-            response.raise_for_status()
-            return await response.json()
 
-    async def _async_load_inky(self) -> NatureGallery:
+        async def _request() -> Any:
+            effective = timeout_seconds
+            if deadline is not None:
+                remaining_now = deadline - time.monotonic()
+                if remaining_now <= 0.1:
+                    raise TimeoutError("Remote catalog refresh budget exceeded")
+                effective = min(effective, remaining_now)
+            async with session.get(
+                url,
+                params=params,
+                headers=headers,
+                timeout=_build_http_timeout(effective),
+            ) as response:
+                response.raise_for_status()
+                return await response.json()
+
+        if semaphore is not None:
+            async with semaphore:
+                return await _request()
+        return await _request()
+
+    async def _async_load_inky(
+        self,
+        *,
+        semaphore: asyncio.Semaphore | None = None,
+        deadline: float | None = None,
+    ) -> NatureGallery:
         branch = await self._async_get_json(
-            f"https://api.github.com/repos/{INKY_REPO}/branches/{INKY_BRANCH}"
+            f"https://api.github.com/repos/{INKY_REPO}/branches/{INKY_BRANCH}",
+            semaphore=semaphore,
+            deadline=deadline,
         )
         commit_sha = str(branch["commit"]["sha"])
         tree_sha = str(branch["commit"]["commit"]["tree"]["sha"])
         tree = await self._async_get_json(
-            f"https://api.github.com/repos/{INKY_REPO}/git/trees/{tree_sha}?recursive=1"
+            f"https://api.github.com/repos/{INKY_REPO}/git/trees/{tree_sha}?recursive=1",
+            semaphore=semaphore,
+            deadline=deadline,
         )
         if tree.get("truncated"):
             raise RuntimeError("GitHub returned a truncated Inky Bird Frame tree")
@@ -373,6 +553,9 @@ class NatureFrameCatalog:
         self,
         key: str,
         spec: CommonsGallerySpec,
+        *,
+        semaphore: asyncio.Semaphore | None = None,
+        deadline: float | None = None,
     ) -> NatureGallery:
         portrait: list[NatureImage] = []
         landscape: list[NatureImage] = []
@@ -387,6 +570,13 @@ class NatureFrameCatalog:
                 category_count < per_category
                 and len(portrait) + len(landscape) < spec.max_items
             ):
+                if deadline is not None and time.monotonic() >= deadline - 0.1:
+                    if portrait or landscape:
+                        break
+                    raise TimeoutError(
+                        f"Timed out before loading Commons gallery {key}"
+                    )
+
                 params = {
                     "action": "query",
                     "format": "json",
@@ -403,7 +593,30 @@ class NatureFrameCatalog:
                 if continuation:
                     params["gcmcontinue"] = continuation
 
-                data = await self._async_get_json(COMMONS_API, params=params)
+                try:
+                    data = await self._async_get_json(
+                        COMMONS_API,
+                        params=params,
+                        semaphore=semaphore,
+                        deadline=deadline,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as err:
+                    # Keep already-fetched pages when a later pagination call
+                    # times out or fails so slow upstream pagination never
+                    # discards usable images.
+                    if portrait or landscape:
+                        _LOGGER.debug(
+                            "Stopping pagination early for Commons gallery %s (%s); "
+                            "keeping %d loaded image(s)",
+                            key,
+                            err,
+                            len(portrait) + len(landscape),
+                        )
+                        break
+                    raise
+
                 pages = data.get("query", {}).get("pages", [])
 
                 for page in pages:
